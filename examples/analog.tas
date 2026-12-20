@@ -1,0 +1,12 @@
+# Half a second forward at 60 Hz
+30,LS(0,1)
+2,LS(0,1),A
+15,LS(0,1)
+10
+
+# Hold LT while ramping RT
+5,LT,RT(0.25)
+5,LT,RT(0.5)
+5,LT,RT(0.75)
+5,LT,RT
+10
