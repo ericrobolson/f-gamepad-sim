@@ -119,7 +119,8 @@ mod tests {
         assert_eq!(post("play", "1,C").await.unwrap().status(), 400);
         assert_eq!(post("check", "1,A").await.unwrap().status(), 200);
         assert_eq!(engine.lock().unwrap().queued().count(), 0);
-        let j = post("play", "2,A\n1")
+        let mixed = "2,A,key_w,btn_left,MOVE(1,0)\n1";
+        let j = post("play", mixed)
             .await
             .unwrap()
             .json::<Value>()

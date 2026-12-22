@@ -18,14 +18,14 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about = "Play Xbox input scripts on a Linux virtual gamepad")]
+#[command(version, about = "Play Xbox, keyboard and mouse scripts on Linux")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
 }
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start the virtual controller and localhost API.
+    /// Start the virtual controller, keyboard, mouse and localhost API.
     Serve {
         #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u32).range(1..=1000))]
         hz: u32,

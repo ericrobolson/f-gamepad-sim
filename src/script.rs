@@ -1,7 +1,38 @@
-use serde::Serialize;
+use anyhow::{Context, Result, ensure};
+use evdev::KeyCode;
+use serde::{Serialize, Serializer};
 use std::collections::BTreeSet;
+
+pub(crate) const MOUSE_BUTTONS: [KeyCode; 5] = [
+    KeyCode::BTN_LEFT,
+    KeyCode::BTN_RIGHT,
+    KeyCode::BTN_MIDDLE,
+    KeyCode::BTN_SIDE,
+    KeyCode::BTN_EXTRA,
+];
+pub(crate) const KEYBOARD: std::ops::RangeInclusive<KeyCode> = KeyCode::KEY_ESC..=KeyCode::KEY_F24;
+
+fn key_names<S: Serializer>(keys: &BTreeSet<KeyCode>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(keys.iter().map(|k| format!("{k:?}")))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Desktop {
+    #[serde(serialize_with = "key_names")]
+    pub keys: BTreeSet<KeyCode>,
+    pub movement: [i32; 2],
+    pub wheel: i32,
+}
+impl Desktop {
+    pub fn is_idle(&self) -> bool {
+        self.keys.is_empty() && self.movement == [0, 0] && self.wheel == 0
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct State {
+    #[serde(skip_serializing_if = "Desktop::is_idle")]
+    pub desktop: Desktop,
     pub buttons: BTreeSet<String>,
     pub sticks: [Option<[f32; 2]>; 2],
     pub triggers: [f32; 2],
@@ -12,7 +43,6 @@ pub struct Run {
     pub state: State,
 }
 
-use anyhow::{Context, Result, ensure};
 pub const KEYS: [&str; 15] = [
     "A", "B", "X", "Y", "LB", "RB", "LSB", "RSB", "START", "BACK", "GUIDE", "U", "D", "L", "R",
 ];
@@ -58,7 +88,29 @@ fn line(s: &str) -> Result<Run> {
             ensure!((min..=1.).contains(&n), "out of range: {field}");
             Ok(n)
         };
+        let delta = |v: &str| {
+            v.trim()
+                .parse::<i32>()
+                .with_context(|| format!("expected integer in {field}"))
+        };
         match key {
+            "MOVE" => {
+                let (x, y) = args
+                    .and_then(|a| a.split_once(','))
+                    .context("expected MOVE(dx,dy)")?;
+                state.desktop.movement = [delta(x)?, delta(y)?];
+            }
+            "WHEEL" => state.desktop.wheel = delta(args.context("expected WHEEL(steps)")?)?,
+            k if k.starts_with("KEY_") || k.starts_with("BTN_") => {
+                let code = k
+                    .parse::<KeyCode>()
+                    .with_context(|| format!("unknown key {k}"))?;
+                ensure!(
+                    args.is_none() && (KEYBOARD.contains(&code) || MOUSE_BUTTONS.contains(&code)),
+                    "invalid input '{field}'"
+                );
+                ensure!(state.desktop.keys.insert(code), "duplicate {key}");
+            }
             "LT" | "RT" => {
                 state.triggers[usize::from(key == "RT")] = number(args.unwrap_or("1"), 0.)?
             }
@@ -110,6 +162,7 @@ pub fn merge(mut physical: State, script: &State) -> State {
             physical.buttons.remove(b);
         }
     }
+    physical.desktop.clone_from(&script.desktop);
     physical.buttons.extend(script.buttons.iter().cloned());
     for i in 0..2 {
         physical.sticks[i] = script.sticks[i].or(physical.sticks[i]);
@@ -136,6 +189,13 @@ mod tests {
             "0",
             "-1",
             "1,C",
+            "1,KEY_FAKE",
+            "1,KEY_W,key_w",
+            "1,BTN_SOUTH",
+            "1,BTN_LEFT(1)",
+            "1,MOVE(2)",
+            "1,MOVE(2,1.5)",
+            "1,WHEEL(1,2)",
             "1,L,R",
             "1,U,D",
             "1,a,A",

@@ -1,0 +1,4 @@
+12,KEY_W,KEY_LEFTSHIFT,MOVE(3,0) # sprint and look right
+3,KEY_W,BTN_LEFT                 # keep moving and hold left click
+1,WHEEL(-1)                      # release and scroll down
+2

@@ -1,6 +1,6 @@
 # f-gamepad-sim
 
-Script a virtual Xbox controller on Linux using Rust and uinput. The server owns the controller and plays queued scripts on a dedicated thread. Input is system-wide. Start the server before opening a game and select the virtual controller in its settings.
+Script a virtual Xbox controller, keyboard and mouse on Linux using Rust and uinput. The server owns the controller and plays queued scripts on a dedicated thread. Input is system-wide. Start the server before opening a game and select the virtual controller in its settings.
 
 ## Quick start
 
@@ -27,7 +27,28 @@ $pad queue
 $pad stop
 ```
 
-`check` and `preview` work offline. Preview prints one JSON object per tick, starting at zero. All file arguments accept `-` for stdin. Play and run print a job receipt immediately. With `--wait` they also wait for completion and exit unsuccessfully on cancellation. Interrupting a client leaves the job running. Use `stop` to cancel active and queued scripts, clearing scripted input at the next tick. Ctrl-C in the server releases the physical controller and removes the virtual pad.
+`check` and `preview` work offline. Preview prints one JSON object per tick, starting at zero. All file arguments accept `-` for stdin. Play and run print a job receipt immediately. With `--wait` they also wait for completion and exit unsuccessfully on cancellation. Interrupting a client leaves the job running. Use `stop` to cancel active and queued scripts, clearing scripted input at the next tick. Ctrl-C in the server releases the physical controller and removes the virtual devices.
+
+## Keyboard and mouse
+
+`make run` creates a virtual keyboard and mouse alongside the gamepad by default. Any local process can send system-wide keystrokes and clicks through the API while the server runs. Physical keyboards and mice remain untouched.
+
+Preview with `$pad preview examples/keyboard-mouse.tas`. For playback, focus the intended window before the first input. This example waits two seconds at 60 Hz before holding W and moving the mouse right for half a second.
+
+```sh
+printf '120\n30,KEY_W,MOVE(3,0)\n' | $pad run - --wait
+```
+
+Mix any of these controls with pad inputs on the same line. For example, `3,A,KEY_A,BTN_LEFT` holds both A controls and the left mouse button for three ticks.
+
+| Input | Values |
+| --- | --- |
+| Keyboard | Linux evdev names from code 1 through 194, such as KEY_W, KEY_SPACE, KEY_LEFTSHIFT, KEY_ENTER and KEY_F12 |
+| Mouse buttons | BTN_LEFT BTN_RIGHT BTN_MIDDLE BTN_SIDE BTN_EXTRA |
+| Relative movement | `MOVE(dx,dy)` in integer counts per tick, positive right and down |
+| Vertical scroll | `WHEEL(steps)` in integer steps per tick, positive up |
+
+Movement and scrolling repeat every tick of the line. Pointer acceleration can affect the distance on screen.
 
 ## TAS scripts
 

@@ -2,12 +2,12 @@ use crate::script::State;
 
 use crate::{
     engine::{Input, Output},
-    script::KEYS,
+    script::{Desktop, KEYBOARD, KEYS, MOUSE_BUTTONS},
 };
 use anyhow::{Context, Result};
 use evdev::{
     AbsInfo, AbsoluteAxisCode as Axis, AttributeSet, BusType, Device, EventType, InputEvent,
-    InputId, KeyCode as Key, UinputAbsSetup, uinput::VirtualDevice,
+    InputId, KeyCode as Key, RelativeAxisCode as Rel, UinputAbsSetup, uinput::VirtualDevice,
 };
 use std::time::{Duration, Instant};
 
@@ -65,7 +65,74 @@ fn decode([x, y, l, u, v, r, h, k]: [i32; 8]) -> State {
     }
     state
 }
-pub struct Virtual(VirtualDevice);
+
+const RELATIVE: [Rel; 3] = [Rel::REL_X, Rel::REL_Y, Rel::REL_WHEEL];
+
+fn desktop_events(old: &Desktop, new: &Desktop) -> (Vec<InputEvent>, Vec<InputEvent>) {
+    let (mut keyboard, mut mouse) = (Vec::new(), Vec::new());
+    for (keys, value) in [
+        (old.keys.difference(&new.keys), 0),
+        (new.keys.difference(&old.keys), 1),
+    ] {
+        for key in keys {
+            let events = if KEYBOARD.contains(key) {
+                &mut keyboard
+            } else {
+                &mut mouse
+            };
+            events.push(InputEvent::new(EventType::KEY.0, key.0, value));
+        }
+    }
+    let [x, y] = new.movement;
+    for (axis, value) in RELATIVE.into_iter().zip([x, y, new.wheel]) {
+        if value != 0 {
+            mouse.push(InputEvent::new(EventType::RELATIVE.0, axis.0, value));
+        }
+    }
+    (keyboard, mouse)
+}
+
+struct Devices {
+    keyboard: VirtualDevice,
+    mouse: VirtualDevice,
+    previous: Desktop,
+}
+impl Devices {
+    fn open() -> Result<Self> {
+        let keyboard = VirtualDevice::builder()?
+            .name("f-gamepad-sim Keyboard")
+            .with_keys(&AttributeSet::from_iter(
+                (KEYBOARD.start().0..=KEYBOARD.end().0).map(Key),
+            ))?
+            .build()?;
+        let mouse = VirtualDevice::builder()?
+            .name("f-gamepad-sim Mouse")
+            .with_keys(&AttributeSet::from_iter(MOUSE_BUTTONS))?
+            .with_relative_axes(&AttributeSet::from_iter(RELATIVE))?
+            .build()?;
+        Ok(Self {
+            keyboard,
+            mouse,
+            previous: Desktop::default(),
+        })
+    }
+
+    fn write(&mut self, state: &Desktop) -> Result<()> {
+        let (keyboard, mouse) = desktop_events(&self.previous, state);
+        if !keyboard.is_empty() {
+            self.keyboard.emit(&keyboard)?;
+        }
+        if !mouse.is_empty() {
+            self.mouse.emit(&mouse)?;
+        }
+        self.previous.clone_from(state);
+        Ok(())
+    }
+}
+pub struct Virtual {
+    pad: VirtualDevice,
+    devices: Devices,
+}
 impl Virtual {
     pub fn open() -> Result<Self> {
         let mut keys = AttributeSet::new();
@@ -88,7 +155,10 @@ impl Virtual {
                 AbsInfo::new(0, min, max, 0, 0, 0),
             ))?;
         }
-        Ok(Self(b.build()?))
+        Ok(Self {
+            pad: b.build()?,
+            devices: Devices::open()?,
+        })
     }
 }
 impl Output for Virtual {
@@ -100,7 +170,8 @@ impl Output for Virtual {
             .into_iter()
             .zip(axes(s))
             .map(|(a, v)| InputEvent::new(EventType::ABSOLUTE.0, a.0, v));
-        self.0.emit(&buttons.chain(axes).collect::<Vec<_>>())?;
+        self.devices.write(&s.desktop)?;
+        self.pad.emit(&buttons.chain(axes).collect::<Vec<_>>())?;
         Ok(())
     }
 }
@@ -199,6 +270,32 @@ impl Input for Physical {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_events() {
+        let script = crate::script::parse("2,A,key_w,btn_left,move(3,-2),wheel(1)").unwrap();
+        let merged = crate::script::merge(State::default(), &script[0].state);
+        assert!(merged.buttons.contains("A"));
+        let held = &merged.desktop;
+        let idle = Desktop::default();
+        let (keyboard, mouse) = desktop_events(&idle, held);
+        let key = |code: Key, value| InputEvent::new(EventType::KEY.0, code.0, value);
+        let rel = |code: Rel, value| InputEvent::new(EventType::RELATIVE.0, code.0, value);
+        assert_eq!(keyboard, [key(Key::KEY_W, 1)]);
+        assert_eq!(
+            mouse,
+            [
+                key(Key::BTN_LEFT, 1),
+                rel(Rel::REL_X, 3),
+                rel(Rel::REL_Y, -2),
+                rel(Rel::REL_WHEEL, 1)
+            ]
+        );
+        assert_eq!(desktop_events(held, held), (vec![], mouse[1..].to_vec()));
+        assert_eq!(
+            desktop_events(held, &idle),
+            (vec![key(Key::KEY_W, 0)], vec![key(Key::BTN_LEFT, 0)])
+        );
+    }
     #[test]
     fn roundtrip() {
         let s = crate::script::parse("1,U,R,LS(-1,1),RS(1,-1),LT(0.5),RT")
