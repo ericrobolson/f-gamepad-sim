@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use evdev::KeyCode;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeSet;
 
 pub(crate) const MOUSE_BUTTONS: [KeyCode; 5] = [
@@ -12,13 +12,20 @@ pub(crate) const MOUSE_BUTTONS: [KeyCode; 5] = [
 ];
 pub(crate) const KEYBOARD: std::ops::RangeInclusive<KeyCode> = KeyCode::KEY_ESC..=KeyCode::KEY_F24;
 
+fn read_keys<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<KeyCode>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .iter()
+        .map(|name| name.parse().map_err(serde::de::Error::custom))
+        .collect()
+}
+
 fn key_names<S: Serializer>(keys: &BTreeSet<KeyCode>, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(keys.iter().map(|k| format!("{k:?}")))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Desktop {
-    #[serde(serialize_with = "key_names")]
+    #[serde(serialize_with = "key_names", deserialize_with = "read_keys")]
     pub keys: BTreeSet<KeyCode>,
     pub movement: [i32; 2],
     pub wheel: i32,
@@ -29,9 +36,9 @@ impl Desktop {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct State {
-    #[serde(skip_serializing_if = "Desktop::is_idle")]
+    #[serde(default, skip_serializing_if = "Desktop::is_idle")]
     pub desktop: Desktop,
     pub buttons: BTreeSet<String>,
     pub sticks: [Option<[f32; 2]>; 2],

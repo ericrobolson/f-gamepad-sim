@@ -1,4 +1,4 @@
-use crate::engine::{Engine, Job};
+use crate::engine::{Engine, Job, Rejected, Target};
 use std::sync::{Arc, Mutex};
 pub type Shared = Arc<Mutex<Engine>>;
 
@@ -11,76 +11,100 @@ use axum::{
 };
 use serde_json::{Value, json};
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Submission {
     script: String,
     name: Option<String>,
 }
-type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
-fn submit(e: Shared, s: Submission, play: bool) -> Reply {
-    let runs = parse(&s.script).map_err(|err| {
+type Failure = (StatusCode, Json<Value>);
+fn bad(err: anyhow::Error) -> Failure {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error":err.to_string()})),
+    )
+}
+fn submit(
+    e: Shared,
+    name: Option<String>,
+    runs: Vec<crate::script::Run>,
+    target: Target,
+) -> Result<Json<Job>, Failure> {
+    let mut engine = e.lock().map_err(|_| {
         (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":err.to_string()})),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"worker failed"})),
         )
     })?;
-    if !play {
-        return Ok(Json(
-            json!({"frames":runs.iter().map(|r|r.ticks).sum::<u64>()}),
-        ));
+    engine
+        .submit(name.unwrap_or_else(|| "inline".into()), runs, target)
+        .map(Json)
+        .map_err(|err| {
+            let code = match err {
+                Rejected::Full => StatusCode::TOO_MANY_REQUESTS,
+                Rejected::Closed => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            (code, Json(json!({"error":err.to_string()})))
+        })
+}
+fn lock(e: &Shared) -> Result<std::sync::MutexGuard<'_, Engine>, StatusCode> {
+    e.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+async fn status(State(e): State<Shared>) -> Result<Json<crate::Status>, StatusCode> {
+    Ok(Json(lock(&e)?.status()))
+}
+
+#[cfg(feature = "window")]
+#[derive(serde::Deserialize)]
+struct Focused {
+    title: String,
+    window: u32,
+    script: String,
+    name: Option<String>,
+}
+#[cfg(feature = "window")]
+async fn focused(State(e): State<Shared>, Json(s): Json<Focused>) -> Result<Json<Job>, Failure> {
+    let runs = parse(&s.script).map_err(bad)?;
+    let window = tokio::task::spawn_blocking(move || crate::Window::find(&s.title))
+        .await
+        .map_err(|err| bad(err.into()))?
+        .map_err(bad)?;
+    if window.id() != s.window {
+        return Err(bad(anyhow::anyhow!("window changed")));
     }
-    let mut engine = e.lock().unwrap();
-    if engine.queued().count() >= 128 {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error":"queue full"})),
-        ));
-    }
-    Ok(Json(json!(
-        engine.enqueue(s.name.unwrap_or_else(|| "inline".into()), runs)
-    )))
+    submit(e, s.name, runs, Target::Focused(window))
 }
-async fn status(State(e): State<Shared>) -> Json<Value> {
-    let e = e.lock().unwrap();
-    let remaining = e.current().map_or(0, |j| j.frames - j.tick);
-    Json(json!({
-        "hz": e.hz,
-        "current": e.current(),
-        "remaining_seconds": remaining as f64 / e.hz as f64,
-        "queue_length": e.queued().count(),
-        "connected": e.connected,
-        "effective": e.effective,
-        "overruns": e.overruns
-    }))
+async fn play(State(e): State<Shared>, Json(s): Json<Submission>) -> Result<Json<Job>, Failure> {
+    submit(e, s.name, parse(&s.script).map_err(bad)?, Target::Any)
+}
+async fn check(Json(s): Json<Submission>) -> Result<Json<Value>, Failure> {
+    let runs = parse(&s.script).map_err(bad)?;
+    Ok(Json(
+        json!({"frames":runs.iter().map(|r|r.ticks).sum::<u64>()}),
+    ))
 }
 
-async fn play(State(e): State<Shared>, Json(s): Json<Submission>) -> Reply {
-    submit(e, s, true)
-}
-
-async fn check(State(e): State<Shared>, Json(s): Json<Submission>) -> Reply {
-    submit(e, s, false)
-}
-
-async fn queue(State(e): State<Shared>) -> Json<Vec<Job>> {
-    Json(e.lock().unwrap().queued().cloned().collect())
+async fn queue(State(e): State<Shared>) -> Result<Json<Vec<Job>>, StatusCode> {
+    Ok(Json(lock(&e)?.queued().cloned().collect()))
 }
 
 async fn job(State(e): State<Shared>, Path(id): Path<u64>) -> Result<Json<Job>, StatusCode> {
-    e.lock()
-        .unwrap()
+    lock(&e)?
         .find(id)
         .cloned()
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
 }
 
-async fn stop(State(e): State<Shared>) -> Json<Value> {
-    e.lock().unwrap().stop();
-    Json(json!({"stopped": true}))
+async fn stop(State(e): State<Shared>) -> Result<Json<Value>, StatusCode> {
+    lock(&e)?.stop();
+    Ok(Json(json!({"stopped": true})))
 }
 
 pub fn router(e: Shared) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "window")]
+    let router = router.route("/api/play-focused", post(focused));
+    router
         .route("/api/status", get(status))
         .route("/api/play", post(play))
         .route("/api/check", post(check))

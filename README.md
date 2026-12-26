@@ -1,6 +1,6 @@
 # f-gamepad-sim
 
-Script a virtual Xbox controller, keyboard and mouse on Linux using Rust and uinput. The server owns the controller and plays queued scripts on a dedicated thread. Input is system-wide. Start the server before opening a game and select the virtual controller in its settings.
+Control a virtual Xbox controller, keyboard and mouse on Linux from the CLI or a Rust app. Use the local server to share a queue across apps, or [embed the simulator](#embedded-playback) in one process. Input is system-wide. Start the server or embedded simulator before opening a game and select its controller in the game settings.
 
 ## Quick start
 
@@ -28,6 +28,134 @@ $pad stop
 ```
 
 `check` and `preview` work offline. Preview prints one JSON object per tick, starting at zero. All file arguments accept `-` for stdin. Play and run print a job receipt immediately. With `--wait` they also wait for completion and exit unsuccessfully on cancellation. Interrupting a client leaves the job running. Use `stop` to cancel active and queued scripts, clearing scripted input at the next tick. Ctrl-C in the server releases the physical controller and removes the virtual devices.
+
+## Use from Rust
+
+Add the GitHub dependency to your app's `Cargo.toml`. The package is `f-gamepad-sim` and the Rust import is `f_gamepad_sim`. To pin a specific commit, replace `branch = "main"` with `rev = "<commit SHA>"`.
+
+```toml
+[dependencies]
+f-gamepad-sim = { git = "https://github.com/ericrobolson/f-gamepad-sim", branch = "main", default-features = false, features = ["sync"] }
+anyhow = "1"
+```
+
+| Feature | What it enables |
+| --- | --- |
+| None | Build and validate scripts offline with `Script` or `script::parse`. Linux key names come from evdev. |
+| `sync` | `blocking::Client` for synchronous applications |
+| `async` | `Client` for Tokio applications |
+| `embedded` | `Simulator` with its own playback thread and devices |
+| `server` | Embedded playback plus the Axum router |
+| `cli` (default) | Command-line binary, async client and server |
+| `window` | X11 lookup, activation and focus guards. Combine with a client, embedded mode or the CLI. |
+
+### Blocking client
+
+Start `f-gamepad-sim serve` first. Only the server needs device permissions. Use this client outside async runtimes.
+
+```rust
+use f_gamepad_sim::{Button, Script, blocking::Client};
+
+fn main() -> anyhow::Result<()> {
+    let pad = Client::new();
+    let combo = Script::new()
+        .hold([Button::X, Button::Y], 3)
+        .wait(2)
+        .press(Button::A);
+    combo.check()?; // Local validation
+    let handle = pad.play_named("combo", combo)?;
+    println!("Queued job {}", handle.receipt.id);
+    let job = handle.wait()?;
+    println!("Completed {} ticks", job.tick);
+    Ok(())
+}
+```
+
+Both clients accept TAS text or a `Script`. Use `check` for server-side validation, `status` for a snapshot, `queue` for pending jobs and `job(id)` for a single receipt. `wait` returns a completed `Job` or an error on cancellation, expiration or request failure. Dropping the handle leaves playback running. **`stop()` cancels all clients' jobs.**
+
+`Client::new()` uses `127.0.0.1:7878`. Both clients accept another loopback socket address with `Client::at("127.0.0.1:9000".parse()?)?`. Each request has a ten-second timeout. Waiting for a job has no overall deadline.
+
+### Async client
+
+Replace `sync` with `async` and add `tokio = { version = "1", features = ["macros", "rt"] }` to the app's dependencies.
+
+```rust
+use f_gamepad_sim::Client;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> anyhow::Result<()> {
+    let pad = Client::new();
+    pad.play("3,A\n2\n3,B").await?.wait().await?;
+    println!("{} jobs pending", pad.status().await?.queue_length);
+    Ok(())
+}
+```
+
+### Embedded playback
+
+Use `features = ["embedded"]` to run without a server or a listening socket. The app needs the same device permissions as the CLI server. Embedded mode defaults to 60 Hz with physical merging off. Set `.merge(true)` to grab a matching controller.
+
+```rust
+use f_gamepad_sim::{Button, Script, Simulator};
+
+fn main() -> anyhow::Result<()> {
+    let sim = Simulator::builder().hz(120).merge(false).start()?;
+    sim.play(Script::new().hold(Button::A, 6))?.wait()?;
+    sim.shutdown()
+}
+```
+
+Keep the simulator alive while the game uses its devices. Dropping it stops and joins the worker. Use `shutdown()` to surface worker errors. For custom backends, pass implementations of `engine::Input` and `engine::Output` to `start_with`. With `server`, `sim.router()` shares this worker's queue. Bind it only to loopback and shut down the HTTP listener with the simulator.
+
+### Building input sequences
+
+`hold` takes a single input or a chord and a positive duration in ticks. Each step replaces the entire scripted state. `press` and `click` each add one tick down and one tick released. `move_mouse` lasts one tick. Use `Control` to mix devices or add analog values.
+
+```rust
+use f_gamepad_sim::{Button, Control, Key, KeyCode, Mouse, Script};
+
+fn main() -> anyhow::Result<()> {
+    let script = Script::new()
+        .hold([KeyCode::KEY_LEFTSHIFT, Key::W], 30)
+        .hold([Button::A.into(), Control::LeftStick(0.5, 0.0)], 3)
+        .move_mouse(12, -4)
+        .click(Mouse::Left);
+    script.check()?;
+    print!("{script}");
+    Ok(())
+}
+```
+
+This example only prints TAS text. The parser checks durations, conflicting inputs and analog ranges at validation or submission time. Use `KeyCode` for Linux key names beyond the `Key` shortcuts.
+
+## X11 window selection
+
+Build both the server and client with `window`. Run these in separate terminals on the same X11 display.
+
+```sh
+cargo run --features window -- serve --no-merge
+cargo run --features window -- play '3,A' --window 'My Game' --wait
+```
+
+`run` also accepts `--window`. The CLI requests focus immediately and waits up to two seconds for confirmation. Use a unique, exact, case-sensitive title. Missing and duplicate titles fail. A window manager can deny activation. Native Wayland sessions are unsupported.
+
+For a Rust app, enable `["sync", "window"]`. The async client and embedded simulator also provide `play_guarded`. Window lookup and activation are synchronous.
+
+```rust
+use f_gamepad_sim::{Window, blocking::Client};
+
+fn main() -> anyhow::Result<()> {
+    let game = Window::find("My Game")?;
+    game.focus()?;
+    game.wait_for_focus()?;
+    Client::new().play_guarded(&game, "3,A")?.wait()?;
+    Ok(())
+}
+```
+
+The worker checks keyboard focus before each guarded tick, including the first tick after queueing. Focus on a child of the selected window counts. On a mismatch or query error it releases scripted input and cancels that job. Other jobs stay queued. Ordinary `play` has no guard.
+
+**Input remains system-wide.** Focus can change between the check and event delivery. Mouse clicks follow the pointer and games can read controllers in the background. Use a dedicated session when misplaced input would matter. Xvfb isolates window tests only. Linux uinput events still reach the host.
 
 ## Keyboard and mouse
 
@@ -92,6 +220,7 @@ curl -sS \
 | Method | Path | Result |
 | --- | --- | --- |
 | POST | /api/play | Submit script text and optional name. Returns id, name, status, frames, tick and hz. |
+| POST | /api/play-focused | Requires the window feature. Submit script, optional name, exact title and numeric X11 window ID in `window`. The server verifies the match and guards playback. |
 | POST | /api/check | Same request, returns validated frame count without enqueueing. |
 | GET | /api/status | Current job, ticks emitted, remaining seconds after this tick, queue length, physical connection, merged state, rate and overrun count. |
 | GET | /api/queue | Pending jobs in order. |
@@ -100,8 +229,26 @@ curl -sS \
 
 Invalid scripts return HTTP 400 with a line number for malformed lines. The queue holds 128 waiting jobs (429 when full). The last 1024 finished jobs are retained in memory. Unknown or expired IDs return 404. Restarting the server clears all jobs.
 
+Guarded clients use a separate endpoint so a server without window support returns 404. Plain play and check reject unknown fields. A router retained after worker shutdown rejects submissions with 503. Rust callers of the low-level engine now match `JobStatus::Queued`, `Running`, `Completed` or `Cancelled` instead of comparing strings. HTTP status values remain lowercase.
+
 ## Development
 
-`cargo test` runs the suite once. `make test` uses `cargo watch -x test` for continuous testing (install with `cargo install cargo-watch`). Run `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` before sharing changes.
+```sh
+cargo test
+cargo test --no-default-features
+cargo test --all-features
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+```
 
-Tests use the Clock, Input and Output traits to simulate scheduling, disconnects and controller states. API tests run on an ephemeral loopback port. No test requires a controller or uinput access.
+The regular suite uses recording backends and ephemeral loopback servers. The all-features suite exercises both Rust clients against a shared worker. Two opt-in tests exercise the desktop and device interfaces.
+
+```sh
+# Create two real windows on an isolated X11 display with a recording backend.
+xvfb-run -a cargo test --all-features --test playback focus_guard -- --ignored
+
+# Stop existing simulators first. This emits a real system-wide gamepad A press.
+cargo test --all-features --test uinput -- --ignored
+```
+
+The device test needs write access to `/dev/uinput` and read access to the new virtual gamepad event node. It verifies both press and release through evdev. No physical controller is required.

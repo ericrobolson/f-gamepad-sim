@@ -1,27 +1,21 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use f_gamepad_sim::{
-    api,
-    engine::{Clock, Engine, Timer},
-    linux::{Physical, Virtual},
-    script::parse,
-};
-use serde_json::{Value, json};
+use f_gamepad_sim::{Client, Simulator, script::parse};
+use serde_json::json;
 use std::{
     fs,
     io::{Read, Write},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+    time::Duration,
 };
-
 #[derive(Parser)]
 #[command(version, about = "Play Xbox, keyboard and mouse scripts on Linux")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
+    /// Focus this exact X11 title and cancel playback on focus loss.
+    #[cfg(feature = "window")]
+    #[arg(long, global = true)]
+    window: Option<String>,
 }
 #[derive(Subcommand)]
 enum Cmd {
@@ -65,106 +59,34 @@ fn read(file: &str) -> Result<String> {
         Ok(fs::read_to_string(file).with_context(|| format!("reading {file}"))?)
     }
 }
-struct Real(Instant);
-impl Clock for Real {
-    fn now(&self) -> Duration {
-        self.0.elapsed()
-    }
-    fn sleep(&mut self, d: Duration) {
-        std::thread::sleep(d)
-    }
-}
-const ADDR: &str = "127.0.0.1:7878";
 async fn serve(hz: u32, merge: bool) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(ADDR).await?;
-    let mut output = Virtual::open()?;
-    let mut input = Physical::new(merge);
-    let engine = Arc::new(Mutex::new(Engine::new(hz)));
-    engine.lock().unwrap().tick(&mut input, &mut output)?;
-    let app = api::router(engine.clone());
-    let quit = Arc::new(AtomicBool::new(false));
-    let stop = quit.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:7878").await?;
+    let sim = Simulator::builder().hz(hz).merge(merge).start()?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let worker =
-        std::thread::Builder::new()
-            .name("gamepad".into())
-            .spawn(move || -> Result<()> {
-                let _tx = tx;
-                let mut timer = Timer::default();
-                let mut clock = Real(Instant::now());
-                while !stop.load(Ordering::Relaxed) {
-                    engine.lock().unwrap().tick(&mut input, &mut output)?;
-                    if timer.wait(&mut clock, hz) {
-                        engine.lock().unwrap().overruns += 1;
-                    }
-                }
-                Ok(())
-            })?;
-    tracing::info!("listening on http://{ADDR} at {hz} Hz");
+    tracing::info!("listening on http://{} at {hz} Hz", listener.local_addr()?);
     let result = tokio::select! {
-        result = async { axum::serve(listener, app).await } => result,
+        result = axum::serve(listener,sim.router()) => result,
         result = tokio::signal::ctrl_c() => result,
         _ = term.recv() => Ok(()),
-        _ = rx => Ok(()),
-    };
-    quit.store(true, Ordering::Relaxed);
-    worker
-        .join()
-        .map_err(|_| anyhow::anyhow!("playback thread panicked"))??;
-    Ok(result?)
-}
-struct Client {
-    http: reqwest::Client,
-}
-fn job_finished(reply: &Value) -> Result<bool> {
-    match reply["status"].as_str() {
-        Some("queued" | "running") => Ok(false),
-        Some("completed") => Ok(true),
-        Some("cancelled") => bail!("job cancelled"),
-        _ => bail!("invalid job status: {}", reply["status"]),
-    }
-}
-
-impl Client {
-    async fn call(&self, path: &str, body: Option<Value>) -> Result<Value> {
-        let url = format!("http://{ADDR}/api/{path}");
-        let req = match body {
-            Some(b) => self.http.post(url).json(&b),
-            None => self.http.get(url),
-        };
-        let res = req
-            .send()
-            .await
-            .context("request failed, is f-gamepad-sim serve running?")?;
-        if !res.status().is_success() {
-            bail!("{}: {}", res.status(), res.text().await?)
-        }
-        Ok(res.json().await?)
-    }
-    async fn play(&self, script: String, name: String, wait: bool) -> Result<()> {
-        let job = self
-            .call("play", Some(json!({"name":name,"script":script})))
-            .await?;
-        println!("{job}");
-        if wait {
-            let id = job["id"].as_u64().context("missing or invalid job ID")?;
-            let path = format!("jobs/{id}");
-            loop {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                let j = self.call(&path, None).await?;
-                if job_finished(&j)? {
-                    break;
-                }
+        _ = async {
+            while !sim.is_finished() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }
-        Ok(())
-    }
+        } => Ok(())
+    };
+    sim.shutdown()?;
+    Ok(result?)
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
-    let cmd = Cli::parse().command;
+    let cli = Cli::parse();
+    let cmd = cli.command;
+    #[cfg(feature = "window")]
+    anyhow::ensure!(
+        cli.window.is_none() || matches!(cmd, Cmd::Play { .. } | Cmd::Run { .. }),
+        "--window requires play or run"
+    );
     match &cmd {
         Cmd::Serve { hz, no_merge } => return serve(*hz, !no_merge).await,
         Cmd::Check { file } | Cmd::Preview { file } => {
@@ -185,39 +107,37 @@ async fn main() -> Result<()> {
         }
         _ => {}
     }
-    let client = Client {
-        http: reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?,
-    };
-    let data = match cmd {
-        Cmd::Run { file, wait } => return client.play(read(&file)?, file, wait).await,
-        Cmd::Play { script, wait } => return client.play(script, "inline".into(), wait).await,
-        Cmd::Status => client.call("status", None).await?,
-        Cmd::Queue => client.call("queue", None).await?,
-        Cmd::Stop => client.call("stop", Some(json!({}))).await?,
+    let client = Client::new();
+    let (script, name, wait) = match cmd {
+        Cmd::Run { file, wait } => (read(&file)?, file, wait),
+        Cmd::Play { script, wait } => (script, "inline".into(), wait),
+        Cmd::Status => return print_json(client.status().await?),
+        Cmd::Queue => return print_json(client.queue().await?),
+        Cmd::Stop => {
+            client.stop().await?;
+            return print_json(json!({"stopped":true}));
+        }
         _ => unreachable!(),
     };
-    println!("{}", serde_json::to_string_pretty(&data)?);
+    #[cfg(feature = "window")]
+    let handle = if let Some(title) = cli.window {
+        parse(&script)?;
+        let window = f_gamepad_sim::Window::find(&title)?;
+        window.focus()?;
+        window.wait_for_focus()?;
+        client.play_named_guarded(&name, &window, script).await?
+    } else {
+        client.play_named(&name, script).await?
+    };
+    #[cfg(not(feature = "window"))]
+    let handle = client.play_named(&name, script).await?;
+    println!("{}", json!(handle.receipt));
+    if wait {
+        handle.wait().await?;
+    }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn wait_only_polls_live_jobs() {
-        for status in ["queued", "running"] {
-            assert!(!job_finished(&json!({"status":status})).unwrap());
-        }
-        assert!(job_finished(&json!({"status":"completed"})).unwrap());
-        for invalid in [
-            json!({}),
-            json!({"status":"other"}),
-            json!({"status":"cancelled"}),
-        ] {
-            assert!(job_finished(&invalid).is_err());
-        }
-    }
+fn print_json(value: impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
 }

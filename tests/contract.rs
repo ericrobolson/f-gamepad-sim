@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 use f_gamepad_sim::{api, engine::Engine};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -44,5 +45,26 @@ async fn job_receipts_queue_limit_and_cancellation() {
         json!({"stopped":true})
     );
     assert_eq!(play("1").await.unwrap().status(), 200);
+    server.abort();
+}
+
+#[tokio::test]
+async fn never_silently_ignore_a_guard() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    let engine = Arc::new(Mutex::new(Engine::new(60)));
+    let router = api::router(engine.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    for path in ["play", "play-focused"] {
+        let reply = c
+            .post(format!("{url}/{path}"))
+            .json(&json!({"window":1,"script":"1,A"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(reply.status().is_client_error());
+    }
+    assert_eq!(engine.lock().unwrap().queued().count(), 0);
     server.abort();
 }

@@ -69,7 +69,13 @@ fn cancellation_and_disconnect() {
     e.stop();
     e.tick(&mut pad, &mut out).unwrap();
     assert_eq!(out.0[1], pad.0.unwrap());
-    assert_eq!(e.done.iter().filter(|j| j.status == "cancelled").count(), 2);
+    assert_eq!(
+        e.done
+            .iter()
+            .filter(|j| j.status == JobStatus::Cancelled)
+            .count(),
+        2
+    );
     e.tick(&mut Pad(None), &mut out).unwrap();
     assert_eq!(e.effective, State::default());
 }
@@ -124,9 +130,9 @@ fn failed_writes_preserve_job_progress_and_release() {
         assert!(e.effective.buttons.contains(key));
     }
     assert!(e.tick(&mut pad, &mut Broken).is_err());
-    assert_eq!(e.find(id).unwrap().status, "running");
+    assert_eq!(e.find(id).unwrap().status, JobStatus::Running);
     e.tick(&mut pad, &mut out).unwrap();
-    assert_eq!(e.find(id).unwrap().status, "completed");
+    assert_eq!(e.find(id).unwrap().status, JobStatus::Completed);
 }
 
 #[test]
@@ -150,8 +156,8 @@ fn invalid_direct_submissions_do_not_break_playback() {
         ],
     ] {
         let job = e.enqueue("invalid".into(), runs);
-        assert_eq!(job.status, "cancelled");
-        assert_eq!(e.find(job.id).unwrap().status, "cancelled");
+        assert_eq!(job.status, JobStatus::Cancelled);
+        assert_eq!(e.find(job.id).unwrap().status, JobStatus::Cancelled);
     }
     assert_eq!(e.queued().count(), 0);
 }
