@@ -244,6 +244,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "f-core"
+version = "0.1.0"
+source = "git+https://github.com/ericrobolson/f-core?rev=d5a0cd4a8d71921962ae4bccd4397ab20a241acb#d5a0cd4a8d71921962ae4bccd4397ab20a241acb"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "f-gamepad-sim"
 version = "0.1.0"
 dependencies = [
@@ -251,6 +259,7 @@ dependencies = [
  "axum",
  "clap",
  "evdev",
+ "f-core",
  "libc",
  "reqwest",
  "serde",

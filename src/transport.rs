@@ -13,6 +13,13 @@ pub struct Check {
 pub struct Stop {
     pub stopped: bool,
 }
+pub fn api_url(addr: SocketAddr) -> Result<String> {
+    // HTTP is permitted only on loopback by the shared API base policy.
+    f_core::http::api_base(&format!("http://{addr}/api"))
+        .map(String::from)
+        .map_err(|_| anyhow::anyhow!("expected a loopback address"))
+}
+
 pub fn decode<T: serde::de::DeserializeOwned>(
     status: reqwest::StatusCode,
     bytes: &[u8],
@@ -53,5 +60,20 @@ impl<'a> Submission<'a> {
         } else {
             "play"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_loopback_api_addresses() {
+        assert_eq!(
+            api_url("[::1]:7878".parse().unwrap()).unwrap(),
+            "http://[::1]:7878/api"
+        );
+        assert_eq!(api_url(DEFAULT).unwrap(), "http://127.0.0.1:7878/api");
+        assert!(api_url("192.0.2.1:7878".parse().unwrap()).is_err());
     }
 }

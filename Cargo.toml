@@ -8,8 +8,8 @@ default = ["cli"]
 cli = ["async", "server", "dep:clap", "dep:tracing-subscriber", "tokio/signal"]
 server = ["embedded", "dep:axum", "dep:tokio"]
 embedded = ["dep:libc", "dep:tracing"]
-sync = ["dep:reqwest", "reqwest/blocking"]
-async = ["dep:reqwest", "dep:tokio"]
+sync = ["dep:f-core", "dep:reqwest", "reqwest/blocking"]
+async = ["dep:f-core", "dep:reqwest", "dep:tokio"]
 window = ["dep:x11rb"]
 
 [[bin]]
@@ -17,6 +17,7 @@ name = "f-gamepad-sim"
 required-features = ["cli"]
 
 [dependencies]
+f-core = { git = "https://github.com/ericrobolson/f-core", rev = "d5a0cd4a8d71921962ae4bccd4397ab20a241acb", default-features = false, features = ["http"], optional = true }
 anyhow = "1"
 axum = { version = "0.8.9", optional = true }
 clap = { version = "4.6.10", features = ["derive"], optional = true }

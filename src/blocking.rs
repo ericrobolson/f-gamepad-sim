@@ -35,16 +35,13 @@ impl Client {
         Self::at(DEFAULT).expect("initialize local HTTP client")
     }
     pub fn at(addr: SocketAddr) -> Result<Self> {
-        anyhow::ensure!(addr.ip().is_loopback(), "expected a loopback address");
+        let base = api_url(addr)?;
         let http = Http::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT)
             .build()?;
-        Ok(Self {
-            http,
-            base: format!("http://{addr}/api"),
-        })
+        Ok(Self { http, base })
     }
     fn send<T: serde::de::DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
         let res = req
